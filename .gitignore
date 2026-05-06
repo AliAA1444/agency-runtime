@@ -1,0 +1,16 @@
+# Claude Code local overrides (personal, not for version control)
+.claude/settings.local.json
+CLAUDE.local.md
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+
+# Runtime output
+runs/
