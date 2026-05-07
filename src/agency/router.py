@@ -24,4 +24,4 @@ def route_after_supervisor(state: AgencyState) -> str:
 
 
 def route_after_human(state: AgencyState) -> str:
-    return "execute_action" if state.get("human_decision") == "APPROVE" else "log_rejection"
+    return "execute_action" if state.get("human_decision") == "approved" else "log_rejection"

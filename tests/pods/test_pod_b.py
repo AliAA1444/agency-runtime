@@ -25,11 +25,14 @@ _COMFORTABLE_BUDGET = 500_000
 def _make_task(
     target_repo: str = "owner/repo",
     daily_token_budget: int = _COMFORTABLE_BUDGET,
+    force_decision: str = "APPROVE",
 ) -> Task:
+    # force_decision avoids real LLM calls in pod-level tests.
+    # Supervisor decision quality is tested separately in test_supervisor.py.
     return Task(
         task_id="t1",
         pod="B",
-        payload={"target_repo": target_repo},
+        payload={"target_repo": target_repo, "force_decision": force_decision},
         priority=5,
         daily_token_budget=daily_token_budget,
     )
@@ -152,12 +155,15 @@ async def test_pod_b_with_patch_escalates_to_human_gate(
         ),
     )
 
+    monkeypatch.setattr(
+        "agency.supervisor.human_gate.persist_pending_approval", AsyncMock()
+    )
     graph = build_agency_graph(InMemorySaver())
     cfg = default_invoke_config("test-pod-b-escalate")
-    await graph.ainvoke({"task": _make_task()}, cfg)
+    await graph.ainvoke({"task": _make_task(force_decision="ESCALATE")}, cfg)
 
     snap = await graph.aget_state(cfg)
-    # Supervisor should ESCALATE → human_gate interrupt
+    # Supervisor ESCALATEs → human_gate interrupt
     assert snap.next == ("human_gate",)
 
 

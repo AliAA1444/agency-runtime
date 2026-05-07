@@ -26,10 +26,16 @@ def _make_task(
     payload: dict | None = None,
     daily_token_budget: int = _COMFORTABLE_BUDGET,
 ) -> Task:
+    # force_decision="APPROVE" avoids real LLM calls in pod-level tests.
+    # Supervisor decision quality is tested separately in test_supervisor.py.
+    default_payload: dict[str, object] = {
+        "focus_area": "ml-tooling",
+        "force_decision": "APPROVE",
+    }
     return Task(
         task_id="t1",
         pod=pod,  # type: ignore[arg-type]
-        payload=payload or {"focus_area": "ml-tooling"},
+        payload=payload if payload is not None else default_payload,
         priority=5,
         daily_token_budget=daily_token_budget,
     )

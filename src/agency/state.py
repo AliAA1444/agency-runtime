@@ -19,6 +19,7 @@ from .config import DEFAULT_TASK_TOKEN_BUDGET
 
 PodId = Literal["A", "B", "C", "D"]
 Decision = Literal["APPROVE", "REJECT", "ESCALATE"]
+HumanDecision = Literal["approved", "rejected"]
 Severity = Literal["low", "medium", "high", "fatal"]
 
 
@@ -272,6 +273,7 @@ class AgencyState(TypedDict, total=False):
     task: Task
     pod_output: PodOutput | None
     pending_supervisor_verdict: SupervisorVerdict | None
-    human_decision: Decision | None
+    human_decision: HumanDecision | None
+    executed_action: dict[str, Any] | None
     tokens_consumed: int
     error: str | None

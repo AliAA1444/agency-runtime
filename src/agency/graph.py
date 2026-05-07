@@ -21,11 +21,13 @@ from agency.router import (
 )
 from agency.state import AgencyState
 from agency.stubs import (
-    execute_action_node,
-    human_gate_node,
     log_rejection_node,
     pod_c_node,
     pod_d_node,
+)
+from agency.supervisor import (
+    execute_action,
+    human_gate_node,
     supervisor_node,
 )
 
@@ -41,7 +43,7 @@ def build_agency_graph(
     g.add_node("pod_c", pod_c_node)
     g.add_node("pod_d", pod_d_node)
     g.add_node("supervisor", supervisor_node)
-    g.add_node("execute_action", execute_action_node)
+    g.add_node("execute_action", execute_action)
     g.add_node("human_gate", human_gate_node)
     g.add_node("log_rejection", log_rejection_node)
 
@@ -70,7 +72,7 @@ def build_agency_graph(
     g.add_edge("execute_action", END)
     g.add_edge("log_rejection", END)
 
-    return g.compile(checkpointer=checkpointer, interrupt_before=["human_gate"])
+    return g.compile(checkpointer=checkpointer)
 
 
 def default_invoke_config(thread_id: str) -> dict[str, object]:

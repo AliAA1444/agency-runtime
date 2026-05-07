@@ -1,14 +1,18 @@
 """Tests for the LangGraph agency graph wiring and routing."""
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
+from langgraph.types import Command
 
+from agency.circuit_breakers import InMemoryShiftBudget
 from agency.graph import build_agency_graph, default_invoke_config
 from agency.state import Task
+from agency.supervisor import set_shift_budget
 
 
 def _make_task(
@@ -22,23 +26,27 @@ def _make_task(
     return Task(task_id=task_id, pod=pod, payload=payload, priority=5)  # type: ignore[arg-type]
 
 
+@pytest.fixture(autouse=True)
+def _supervisor_budget() -> None:
+    """Wire the supervisor runtime singleton for every test."""
+    set_shift_budget(InMemoryShiftBudget(limit=10_000_000))
+
+
 @pytest.fixture
-def graph_and_saver():
+def graph_and_saver() -> tuple[Any, InMemorySaver]:
     saver = InMemorySaver()
     return build_agency_graph(saver), saver
 
 
 @pytest.fixture
-def pod_a_mocked(monkeypatch) -> None:  # type: ignore[type-arg]
+def pod_a_mocked(monkeypatch: Any) -> None:  # type: ignore[return]
     """Initialise Pod A runtime and mock I/O so graph-level tests stay fast."""
     import agency.pods.pod_a.runtime as rt
-    from agency.circuit_breakers import InMemoryShiftBudget
     from agency.pods.pod_a.transcripts import InMemoryTranscriptStore
 
     prev_sb, prev_ts = rt._shift_budget, rt._transcript_store
     rt.set_shift_budget(InMemoryShiftBudget(10_000_000))
     rt.set_transcript_store(InMemoryTranscriptStore())
-    # scout_candidates returning [] means no triage/debate calls are needed.
     monkeypatch.setattr("agency.pods.pod_a.main.scout_candidates", AsyncMock(return_value=[]))
     yield
     rt._shift_budget = prev_sb
@@ -46,10 +54,9 @@ def pod_a_mocked(monkeypatch) -> None:  # type: ignore[type-arg]
 
 
 @pytest.fixture
-def pod_b_mocked(monkeypatch) -> None:  # type: ignore[type-arg]
+def pod_b_mocked(monkeypatch: Any) -> None:  # type: ignore[return]
     """Initialise Pod B runtime and mock I/O so graph-level tests stay fast."""
     import agency.pods.pod_b.runtime as rt
-    from agency.circuit_breakers import InMemoryShiftBudget
     from agency.pods.pod_b.transcripts import InMemoryTranscriptStore
 
     prev_sb, prev_ts = rt._shift_budget, rt._transcript_store
@@ -72,7 +79,13 @@ def pod_b_mocked(monkeypatch) -> None:  # type: ignore[type-arg]
 class TestRouting:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("pod", ["A", "B", "C", "D"])
-    async def test_routes_to_correct_pod(self, pod: str, pod_a_mocked: None) -> None:
+    async def test_routes_to_correct_pod(
+        self, pod: str, pod_a_mocked: None, monkeypatch: Any
+    ) -> None:
+        persist_mock = AsyncMock()
+        monkeypatch.setattr(
+            "agency.supervisor.human_gate.persist_pending_approval", persist_mock
+        )
         saver = InMemorySaver()
         graph = build_agency_graph(saver)
         cfg = default_invoke_config(f"route-{pod}")
@@ -84,11 +97,14 @@ class TestRouting:
 
 class TestApprovePath:
     @pytest.mark.asyncio
-    async def test_approve_completes_without_error(self, pod_a_mocked: None) -> None:
+    async def test_approve_completes_without_error(
+        self, pod_a_mocked: None
+    ) -> None:
         saver = InMemorySaver()
         graph = build_agency_graph(saver)
         cfg = default_invoke_config("approve-1")
-        task = _make_task("A")
+        # Use force_decision so the Supervisor doesn't call the real LLM
+        task = _make_task("A", force_decision="APPROVE")
         state = await graph.ainvoke({"task": task}, cfg)
         assert state.get("error") is None
         snap = await graph.aget_state(cfg)
@@ -110,39 +126,50 @@ class TestRejectPath:
 
 class TestEscalatePath:
     @pytest.mark.asyncio
-    async def test_escalate_interrupts_before_human_gate(self) -> None:
+    async def test_escalate_interrupts_at_human_gate(
+        self, monkeypatch: Any
+    ) -> None:
+        persist_mock = AsyncMock()
+        monkeypatch.setattr(
+            "agency.supervisor.human_gate.persist_pending_approval", persist_mock
+        )
         saver = InMemorySaver()
         graph = build_agency_graph(saver)
         cfg = default_invoke_config("escalate-1")
-        # Pod D always escalates (unless force_decision overrides it)
-        task = _make_task("D")
+        task = _make_task("D", force_decision="ESCALATE")
         await graph.ainvoke({"task": task}, cfg)
         snap = await graph.aget_state(cfg)
         assert snap.next == ("human_gate",)
 
     @pytest.mark.asyncio
-    async def test_resume_with_approve_completes(self) -> None:
+    async def test_resume_with_approve_completes(self, monkeypatch: Any) -> None:
+        persist_mock = AsyncMock()
+        monkeypatch.setattr(
+            "agency.supervisor.human_gate.persist_pending_approval", persist_mock
+        )
         saver = InMemorySaver()
         graph = build_agency_graph(saver)
         cfg = default_invoke_config("resume-approve")
-        task = _make_task("D")
+        task = _make_task("D", force_decision="ESCALATE")
         await graph.ainvoke({"task": task}, cfg)
-        # Inject human decision and resume
-        await graph.aupdate_state(cfg, {"human_decision": "APPROVE"})
-        state = await graph.ainvoke(None, cfg)
+        # Resume with approved via Command
+        state = await graph.ainvoke(Command(resume="approved"), cfg)
         assert state.get("error") is None
         snap = await graph.aget_state(cfg)
         assert snap.next == ()
 
     @pytest.mark.asyncio
-    async def test_resume_with_reject_sets_error(self) -> None:
+    async def test_resume_with_reject_sets_error(self, monkeypatch: Any) -> None:
+        persist_mock = AsyncMock()
+        monkeypatch.setattr(
+            "agency.supervisor.human_gate.persist_pending_approval", persist_mock
+        )
         saver = InMemorySaver()
         graph = build_agency_graph(saver)
         cfg = default_invoke_config("resume-reject")
-        task = _make_task("D")
+        task = _make_task("D", force_decision="ESCALATE")
         await graph.ainvoke({"task": task}, cfg)
-        await graph.aupdate_state(cfg, {"human_decision": "REJECT"})
-        state = await graph.ainvoke(None, cfg)
+        state = await graph.ainvoke(Command(resume="rejected"), cfg)
         assert state.get("error") == "rejected_by_supervisor"
 
 
@@ -152,7 +179,7 @@ class TestRecursionLimit:
         saver = InMemorySaver()
         graph = build_agency_graph(saver)
         cfg = {"configurable": {"thread_id": "recursion-low"}, "recursion_limit": 1}
-        task = _make_task("A")
+        task = _make_task("A", force_decision="APPROVE")
         with pytest.raises(GraphRecursionError):
             await graph.ainvoke({"task": task}, cfg)
 
@@ -161,6 +188,6 @@ class TestRecursionLimit:
         saver = InMemorySaver()
         graph = build_agency_graph(saver)
         cfg = default_invoke_config("recursion-ok")
-        task = _make_task("A")
+        task = _make_task("A", force_decision="APPROVE")
         state = await graph.ainvoke({"task": task}, cfg)
         assert state.get("error") is None

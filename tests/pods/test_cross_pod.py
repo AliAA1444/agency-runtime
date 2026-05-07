@@ -3,16 +3,24 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock
 
+import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
+from agency.circuit_breakers import InMemoryShiftBudget
 from agency.graph import build_agency_graph, default_invoke_config
 from agency.pods.cross_pod import InMemoryTaskQueue, emit_follow_up
 from agency.state import Task
+from agency.supervisor import set_shift_budget
 from tests.pods.conftest import (
     make_candidate,
     make_debate_outcome,
     make_triage_verdict,
 )
+
+
+@pytest.fixture(autouse=True)
+def _supervisor_budget() -> None:
+    set_shift_budget(InMemoryShiftBudget(limit=10_000_000))
 
 # ---------------------------------------------------------------------------
 # InMemoryTaskQueue
@@ -117,7 +125,7 @@ async def test_pod_a_emits_follow_up_when_quality_report_has_suggestion(
         task = Task(
             task_id="t1",
             pod="A",
-            payload={"focus_area": "ml-tooling"},
+            payload={"focus_area": "ml-tooling", "force_decision": "APPROVE"},
             priority=5,
             daily_token_budget=500_000,
         )
@@ -153,7 +161,7 @@ async def test_pod_a_no_follow_up_when_suggestion_absent(
         task = Task(
             task_id="t2",
             pod="A",
-            payload={"focus_area": "ml-tooling"},
+            payload={"focus_area": "ml-tooling", "force_decision": "APPROVE"},
             priority=5,
             daily_token_budget=500_000,
         )
