@@ -59,8 +59,19 @@ class ShiftBudget:
     """Layer 2 (global): per-shift token tracking with wind-down threshold.
 
     Production deployments back this with Postgres so state survives process
-    restarts within a shift. Subclasses provide the storage. The base class
-    is abstract on `_read_consumed` and `_write_consumed`.
+    restarts within a shift. Subclasses provide the storage.
+
+    Advisory reads vs. debiting writes:
+      - can_accept_new_task: advisory read — may race under concurrent dispatch,
+        which is acceptable (a task may start just as the threshold is crossed).
+      - is_in_winddown: advisory read — same rationale; the orchestrator re-checks
+        before dispatching the next task, so transient over-dispatch is bounded.
+      - record_consumption: DEBITING WRITE — must be atomic; use _atomic_increment.
+
+    # TODO(hardening): PostgresShiftBudget — implement _atomic_increment as a single
+    # UPDATE shift_budget SET consumed = consumed + $1 WHERE shift_id = $2
+    # RETURNING consumed statement to eliminate the in-database race.
+    # See AGENCY_ARCHITECTURE.md §4.3 and the architecture audit.
     """
 
     def __init__(self, limit: int, dsn: str | None = None) -> None:
@@ -76,10 +87,21 @@ class ShiftBudget:
     async def _read_consumed(self) -> int:
         raise NotImplementedError
 
-    async def _write_consumed(self, value: int) -> None:
+    async def _atomic_increment(self, tokens: int) -> int:
+        """Atomically add tokens to consumed; return the new value.
+
+        Subclasses MUST implement this as a single critical section covering
+        the read, range-check, and write — never as separate awaitable calls.
+        Raises BudgetExceeded without mutating state if the limit would be exceeded.
+
+        # TODO(hardening): PostgresShiftBudget — implement as a single
+        # UPDATE shift_budget SET consumed = consumed + $1 … RETURNING consumed.
+        """
         raise NotImplementedError
 
     async def can_accept_new_task(self, est_tokens: int) -> bool:
+        # Advisory read: may race under concurrent dispatch; acceptable because
+        # the orchestrator is the sole dispatcher and re-checks before each task.
         if est_tokens < 0:
             raise ValueError("est_tokens must be non-negative")
         if await self.is_in_winddown():
@@ -90,16 +112,14 @@ class ShiftBudget:
     async def record_consumption(self, tokens: int) -> None:
         if tokens < 0:
             raise ValueError("tokens must be non-negative")
-        consumed = await self._read_consumed()
-        new_value = consumed + tokens
-        if new_value > self._limit:
-            raise BudgetExceeded(
-                f"recording {tokens} tokens would exceed shift limit "
-                f"{self._limit} (consumed={consumed})"
-            )
-        await self._write_consumed(new_value)
+        # RACE-CRITICAL: read-and-update must be one critical section.
+        # See AGENCY_ARCHITECTURE.md §4.3. Do not refactor to read-then-update
+        # without re-verifying atomicity in the subclass implementation.
+        await self._atomic_increment(tokens)
 
     async def is_in_winddown(self) -> bool:
+        # Advisory read: acceptable for the wind-down check. In-flight tasks
+        # are allowed to complete; only new dispatch is blocked after threshold.
         consumed = await self._read_consumed()
         return consumed >= int(self._limit * WIND_DOWN_PCT)
 
@@ -115,9 +135,18 @@ class InMemoryShiftBudget(ShiftBudget):
     async def _read_consumed(self) -> int:
         return self._consumed
 
-    async def _write_consumed(self, value: int) -> None:
+    async def _atomic_increment(self, tokens: int) -> int:
+        # RACE-CRITICAL: lock covers the entire read+check+write so concurrent
+        # asyncio tasks cannot interleave between the read and the write.
         async with self._lock:
-            self._consumed = value
+            new_value = self._consumed + tokens
+            if new_value > self._limit:
+                raise BudgetExceeded(
+                    f"recording {tokens} tokens would exceed shift limit "
+                    f"{self._limit} (consumed={self._consumed})"
+                )
+            self._consumed = new_value
+            return new_value
 
 
 @asynccontextmanager

@@ -92,6 +92,26 @@ class TestShiftBudget:
             await b.record_consumption(-1)
 
 
+class TestInMemoryShiftBudgetConcurrency:
+    @pytest.mark.asyncio
+    async def test_concurrent_record_consumption_does_not_lose_updates(self) -> None:
+        budget = InMemoryShiftBudget(limit=1_000_000)
+        await asyncio.gather(*[budget.record_consumption(1000) for _ in range(100)])
+        assert await budget._read_consumed() == 100_000
+
+    @pytest.mark.asyncio
+    async def test_atomic_primitive_used(self) -> None:
+        import inspect
+        import agency.circuit_breakers as cb_mod
+
+        src = inspect.getsource(cb_mod.InMemoryShiftBudget._atomic_increment)
+        assert "async with self._lock" in src
+
+        src_record = inspect.getsource(cb_mod.ShiftBudget.record_consumption)
+        assert "_atomic_increment" in src_record
+        assert "_read_consumed" not in src_record
+
+
 class TestTaskTimeout:
     @pytest.mark.asyncio
     async def test_completes_within_timeout(self) -> None:
