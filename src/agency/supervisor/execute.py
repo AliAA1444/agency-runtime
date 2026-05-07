@@ -12,14 +12,17 @@ populating them.
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 import re
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 from langchain_core.runnables import RunnableConfig
 
 from agency.config import Settings
+from agency.exceptions import FileContentDrift
 from agency.state import AgencyState
 
 log = logging.getLogger(__name__)
@@ -39,6 +42,28 @@ def _github_headers(token: str) -> dict[str, str]:
     if token:
         h["Authorization"] = f"Bearer {token}"
     return h
+
+
+def _verify_no_drift(patch: dict[str, Any], current_bytes: bytes) -> None:
+    """Raise FileContentDrift if the file changed since the debate.
+
+    Compares the SHA-256 of the currently-fetched raw bytes against the SHA
+    recorded when Pod B's debate reasoned over the file. An empty
+    target_file_sha256 means the field was not set (legacy or test path) and
+    the check is skipped.
+    """
+    expected = str(patch.get("target_file_sha256", ""))
+    if not expected:
+        return
+    current_sha = hashlib.sha256(current_bytes).hexdigest()
+    if current_sha != expected:
+        debate_ts = patch.get("debate_timestamp")
+        raise FileContentDrift(
+            file=str(patch.get("target_file", "<unknown>")),
+            debate_sha=expected,
+            current_sha=current_sha,
+            debate_timestamp=debate_ts,
+        )
 
 
 def _apply_unified_diff(original: str, diff_text: str) -> str:
@@ -187,9 +212,13 @@ async def open_pr_with_patch(
             github_token,
             params={"ref": base_branch},
         )
-        raw_content = base64.b64decode(
+        raw_bytes = base64.b64decode(
             str(file_data.get("content", "")).replace("\n", "")
-        ).decode("utf-8", errors="replace")
+        )
+        raw_content = raw_bytes.decode("utf-8", errors="replace")
+
+        # Drift detection: reject stale patches before applying them.
+        _verify_no_drift(patch, raw_bytes)
 
         # Apply the unified diff
         diff_text: str = str(patch.get("diff_text", ""))
@@ -299,18 +328,44 @@ async def execute_action(
         raw_patches = pod_output.artifact.get("patches", [])
         patches: list[Any] = list(raw_patches) if isinstance(raw_patches, list) else []
         pr_urls: list[str] = []
+        drift_skipped: list[dict[str, Any]] = []
         for patch in patches:
             patch_dict: dict[str, Any] = dict(patch) if not isinstance(patch, dict) else patch
-            pr_url = await open_pr_with_patch(
-                patch_dict,
-                owner=owner,
-                repo=repo,
-                base_branch=base_branch,
-                github_token=github_token,
-                task_id=pod_output.task_id,
-            )
-            pr_urls.append(pr_url)
-        return {"executed_action": {"pr_urls": pr_urls}}
+            try:
+                pr_url = await open_pr_with_patch(
+                    patch_dict,
+                    owner=owner,
+                    repo=repo,
+                    base_branch=base_branch,
+                    github_token=github_token,
+                    task_id=pod_output.task_id,
+                )
+                pr_urls.append(pr_url)
+            except FileContentDrift as drift_err:
+                debate_ts = drift_err.debate_timestamp
+                if isinstance(debate_ts, datetime):
+                    delta_seconds = (datetime.now(UTC) - debate_ts).total_seconds()
+                else:
+                    delta_seconds = None
+                log.error(
+                    "drift_detected",
+                    extra={
+                        "target_file": drift_err.file,
+                        "debate_sha": drift_err.debate_sha,
+                        "current_sha": drift_err.current_sha,
+                        "timestamp_delta_seconds": delta_seconds,
+                    },
+                )
+                drift_skipped.append(
+                    {
+                        "status": "drift_detected",
+                        "target_file": drift_err.file,
+                        "debate_sha": drift_err.debate_sha,
+                        "current_sha": drift_err.current_sha,
+                        "timestamp_delta_seconds": delta_seconds,
+                    }
+                )
+        return {"executed_action": {"pr_urls": pr_urls, "drift_skipped": drift_skipped}}
 
     # Pod C and D: deferred
     return {"executed_action": {"deferred": True}}

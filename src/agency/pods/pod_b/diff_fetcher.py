@@ -6,6 +6,7 @@ Uses the same retry/rate-limit pattern as pod_a/scout.py.
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 import re
 from datetime import datetime
@@ -98,23 +99,34 @@ class GitHubClient:
         assert isinstance(data, dict)
         return data
 
-    async def get_contents(self, owner: str, repo: str, path: str, ref: str) -> str:
+    async def get_contents(
+        self, owner: str, repo: str, path: str, ref: str
+    ) -> tuple[str, str]:
+        """Fetch file content. Returns (decoded_text, sha256_of_raw_bytes).
+
+        sha256 is the hex digest of the raw bytes before UTF-8 decoding —
+        the same bytes execute.py will fetch when applying the patch later.
+        Returns ("", "") if the file cannot be fetched.
+        """
         try:
             data = await self._request(
                 f"{GITHUB_API}/repos/{owner}/{repo}/contents/{path}",
                 params={"ref": ref},
             )
         except GitHubError:
-            return ""
+            return "", ""
         assert isinstance(data, dict)
         content = data.get("content", "")
         encoding = data.get("encoding", "base64")
         if encoding == "base64":
             try:
-                return base64.b64decode(content.replace("\n", "")).decode("utf-8", errors="replace")
+                raw_bytes = base64.b64decode(str(content).replace("\n", ""))
+                sha256 = hashlib.sha256(raw_bytes).hexdigest()
+                return raw_bytes.decode("utf-8", errors="replace"), sha256
             except Exception:
-                return ""
-        return str(content)
+                return "", ""
+        text = str(content)
+        return text, hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _detect_language(path: str) -> SecurityLanguage:
@@ -199,7 +211,7 @@ async def fetch_recent_diffs(
                 all_hunks.extend(_split_hunks(patch))
                 all_ranges.extend(_parse_changed_line_ranges(patch))
 
-            raw_content = await gh.get_contents(owner, name, path, head_sha)
+            raw_content, content_sha256 = await gh.get_contents(owner, name, path, head_sha)
             excerpt = raw_content[:CONTENT_MAX_BYTES]
 
             changed_files.append(
@@ -209,6 +221,7 @@ async def fetch_recent_diffs(
                     diff_hunks=all_hunks,
                     full_content_excerpt=excerpt,
                     changed_line_ranges=all_ranges,
+                    full_content_sha256=content_sha256,
                 )
             )
     finally:

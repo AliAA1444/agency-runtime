@@ -10,9 +10,11 @@ Mirrors pod_a/debate.py but produces PatchProposal artifacts.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -246,12 +248,19 @@ async def innovator_rebut(
 async def director_synthesis(
     task_id: str,
     triaged: TriagedFinding,
+    file: ChangedFile,
     rounds: list[DebateRound],
     converged: bool,
     fatal_unresolved: bool,
     llm: TokenCountedLLM,
 ) -> tuple[PatchProposal | None, int]:
-    """Returns (proposal, tokens). proposal is None when Director outputs DEFER."""
+    """Returns (proposal, tokens). proposal is None when Director outputs DEFER.
+
+    The `file` argument is used to stamp `target_file_sha256` and
+    `debate_timestamp` on the returned proposal so execute.py can detect drift.
+    These fields are injected post-LLM via dict-then-validate, so the Director
+    prompt does not need to produce them.
+    """
     f = triaged.finding
     transcript_lines: list[str] = [
         f"task_id: {task_id}",
@@ -286,8 +295,12 @@ async def director_synthesis(
     if text.upper() == "DEFER" or text.upper().startswith("DEFER"):
         return None, tokens
     try:
-        return PatchProposal.model_validate_json(text), tokens
-    except ValidationError as e:
+        raw_dict = json.loads(text)
+        # Inject drift-detection fields not produced by the LLM.
+        raw_dict["target_file_sha256"] = file.full_content_sha256
+        raw_dict["debate_timestamp"] = datetime.now(UTC).isoformat()
+        return PatchProposal.model_validate(raw_dict), tokens
+    except (ValidationError, ValueError, TypeError) as e:
         log.warning("Director output failed PatchProposal validation; treating as DEFER: %s", e)
         return None, tokens
 
@@ -407,7 +420,7 @@ async def run_debate(
     # Director synthesis
     try:
         proposal, t_dir = await director_synthesis(
-            task_id, triaged, rounds, converged, fatal_unresolved, llm_director
+            task_id, triaged, file, rounds, converged, fatal_unresolved, llm_director
         )
         total_tokens += t_dir
     except (BudgetExceeded, SchemaValidationFailure) as e:

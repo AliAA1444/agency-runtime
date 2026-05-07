@@ -10,7 +10,7 @@ Schema sources:
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, Field
@@ -184,6 +184,7 @@ class ChangedFile(BaseModel):
     diff_hunks: list[str]
     full_content_excerpt: str = Field(max_length=4096)
     changed_line_ranges: list[tuple[int, int]]
+    full_content_sha256: str = ""
 
 
 class Finding(BaseModel):
@@ -233,6 +234,10 @@ class PatchProposal(BaseModel):
     high_signal_agreements: list[str] = Field(default_factory=list)
     unresolved_disagreements: list[str] = Field(default_factory=list)
     supervisor_recommended_action: Literal["APPROVE", "ESCALATE"]
+    # Drift detection: stamped by run_debate after Director synthesis.
+    # Empty string means the field was not set (e.g. legacy or test fixtures).
+    target_file_sha256: str = ""
+    debate_timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
 # --- Shared debate schemas ------------------------------------------------
