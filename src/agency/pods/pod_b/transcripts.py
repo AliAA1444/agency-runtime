@@ -13,6 +13,7 @@ Schema:
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -24,11 +25,14 @@ from agency.state import DebateOutcome
 class TranscriptStore(Protocol):
     async def setup(self) -> None: ...
     async def save(self, task_id: str, payload: dict[str, Any]) -> str: ...
+    async def expire_full_bodies(self, older_than_days: int) -> int: ...
+    async def delete_metadata(self, older_than_days: int) -> int: ...
 
 
 class InMemoryTranscriptStore:
     def __init__(self) -> None:
         self._store: dict[str, dict[str, Any]] = {}
+        self._created_at: dict[str, float] = {}
 
     async def setup(self) -> None:
         return None
@@ -36,7 +40,26 @@ class InMemoryTranscriptStore:
     async def save(self, task_id: str, payload: dict[str, Any]) -> str:
         transcript_id = str(uuid4())
         self._store[transcript_id] = payload
+        self._created_at[transcript_id] = time.time()
         return transcript_id
+
+    async def expire_full_bodies(self, older_than_days: int) -> int:
+        cutoff = time.time() - older_than_days * 86400
+        expired = 0
+        for tid, ts in self._created_at.items():
+            if ts < cutoff and self._store.get(tid, {}).get("redacted") is not True:
+                task_id = self._store[tid].get("task_id", "")
+                self._store[tid] = {"redacted": True, "task_id": task_id}
+                expired += 1
+        return expired
+
+    async def delete_metadata(self, older_than_days: int) -> int:
+        cutoff = time.time() - older_than_days * 86400
+        to_delete = [tid for tid, ts in self._created_at.items() if ts < cutoff]
+        for tid in to_delete:
+            self._store.pop(tid, None)
+            self._created_at.pop(tid, None)
+        return len(to_delete)
 
 
 class PostgresTranscriptStore:
@@ -74,6 +97,39 @@ class PostgresTranscriptStore:
             assert isinstance(transcript_id, str)
             await conn.commit()
         return transcript_id
+
+    async def expire_full_bodies(self, older_than_days: int) -> int:
+        async with await psycopg.AsyncConnection.connect(self._url) as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "UPDATE pod_b_transcripts "
+                    "   SET payload = jsonb_build_object('redacted', true) "
+                    " WHERE created_at < NOW() - make_interval(days => %s) "
+                    "   AND id::text NOT IN ("
+                    "     SELECT transcript_link FROM pending_approvals"
+                    "      WHERE resolved_at IS NULL"
+                    "   )",
+                    (older_than_days,),
+                )
+                count = cur.rowcount or 0
+            await conn.commit()
+        return count
+
+    async def delete_metadata(self, older_than_days: int) -> int:
+        async with await psycopg.AsyncConnection.connect(self._url) as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "DELETE FROM pod_b_transcripts "
+                    " WHERE created_at < NOW() - make_interval(days => %s) "
+                    "   AND id::text NOT IN ("
+                    "     SELECT transcript_link FROM pending_approvals"
+                    "      WHERE resolved_at IS NULL"
+                    "   )",
+                    (older_than_days,),
+                )
+                count = cur.rowcount or 0
+            await conn.commit()
+        return count
 
 
 async def save_transcript(

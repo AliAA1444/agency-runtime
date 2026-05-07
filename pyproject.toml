@@ -18,6 +18,9 @@ dependencies = [
     "tiktoken",
 ]
 
+[project.scripts]
+agency = "agency.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",

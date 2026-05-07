@@ -85,6 +85,17 @@ async def persist_pending_approval(
         )
 
 
+async def fetch_unresolved_approval_transcript_ids() -> set[str]:
+    """Return transcript_link values for all unresolved pending_approvals rows."""
+    pool = await get_pool()
+    await _ensure_schema(pool)
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT transcript_link FROM pending_approvals WHERE resolved_at IS NULL"
+        )
+    return {row["transcript_link"] for row in rows}
+
+
 async def close_pool() -> None:
     """Gracefully close the connection pool. Call on shutdown or between tests."""
     global _pool, _initialized
