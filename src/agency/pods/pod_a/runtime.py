@@ -12,11 +12,13 @@ from __future__ import annotations
 
 from agency.circuit_breakers import ShiftBudget
 from agency.pods.cross_pod import TaskQueue
+from agency.pods.pod_a.cache import ScoutCache
 from agency.pods.pod_a.transcripts import TranscriptStore
 
 _shift_budget: ShiftBudget | None = None
 _transcript_store: TranscriptStore | None = None
 _task_queue: TaskQueue | None = None
+_scout_cache: ScoutCache | None = None
 
 
 def set_shift_budget(budget: ShiftBudget) -> None:
@@ -52,3 +54,12 @@ def set_task_queue(queue: TaskQueue) -> None:
 
 def get_task_queue() -> TaskQueue | None:
     return _task_queue
+
+
+def set_scout_cache(cache: ScoutCache) -> None:
+    global _scout_cache
+    _scout_cache = cache
+
+
+def get_scout_cache() -> ScoutCache | None:
+    return _scout_cache

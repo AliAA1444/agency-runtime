@@ -13,12 +13,17 @@ import logging
 from typing import Any, cast
 
 from agency.circuit_breakers import TokenBudget, task_timeout
-from agency.config import POD_TIMEOUT_SECONDS
+from agency.config import POD_TIMEOUT_SECONDS, Settings
 from agency.exceptions import BudgetExceeded, TaskTimedOut
 from agency.llm import TokenCountedLLM
 from agency.pods.cross_pod import emit_follow_up
 from agency.pods.pod_a.debate import run_debate
-from agency.pods.pod_a.runtime import get_shift_budget, get_task_queue, get_transcript_store
+from agency.pods.pod_a.runtime import (
+    get_scout_cache,
+    get_shift_budget,
+    get_task_queue,
+    get_transcript_store,
+)
 from agency.pods.pod_a.scout import scout_candidates
 from agency.pods.pod_a.transcripts import save_transcript
 from agency.pods.pod_a.triage import composite_score, triage_candidate
@@ -143,6 +148,16 @@ async def pod_a_node(state: AgencyState) -> dict[str, Any]:
                     )
                 except Exception as e:
                     log.warning("failed to emit follow-up for %s: %s", debate.candidate_full_name, e)
+
+    scout_cache = get_scout_cache()
+    if scout_cache is not None:
+        try:
+            cap = Settings().scout_cache_postgres_cap
+            evicted = await scout_cache.evict_oldest_if_over_cap(cap)
+            if evicted:
+                log.info("scout cache evicted %d stale entries (cap=%d)", evicted, cap)
+        except Exception as e:
+            log.warning("scout cache eviction failed (non-fatal): %s", e)
 
     return {
         "pod_output": PodOutput(
