@@ -11,10 +11,12 @@ LangGraph's internal task scheduler.
 from __future__ import annotations
 
 from agency.circuit_breakers import ShiftBudget
+from agency.pods.cross_pod import TaskQueue
 from agency.pods.pod_a.transcripts import TranscriptStore
 
 _shift_budget: ShiftBudget | None = None
 _transcript_store: TranscriptStore | None = None
+_task_queue: TaskQueue | None = None
 
 
 def set_shift_budget(budget: ShiftBudget) -> None:
@@ -41,3 +43,12 @@ def get_transcript_store() -> TranscriptStore:
             "Pod A transcript_store not initialised — call set_transcript_store() at startup"
         )
     return _transcript_store
+
+
+def set_task_queue(queue: TaskQueue) -> None:
+    global _task_queue
+    _task_queue = queue
+
+
+def get_task_queue() -> TaskQueue | None:
+    return _task_queue

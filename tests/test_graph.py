@@ -45,6 +45,30 @@ def pod_a_mocked(monkeypatch) -> None:  # type: ignore[type-arg]
     rt._transcript_store = prev_ts
 
 
+@pytest.fixture
+def pod_b_mocked(monkeypatch) -> None:  # type: ignore[type-arg]
+    """Initialise Pod B runtime and mock I/O so graph-level tests stay fast."""
+    import agency.pods.pod_b.runtime as rt
+    from agency.circuit_breakers import InMemoryShiftBudget
+    from agency.pods.pod_b.transcripts import InMemoryTranscriptStore
+
+    prev_sb, prev_ts = rt._shift_budget, rt._transcript_store
+    rt.set_shift_budget(InMemoryShiftBudget(10_000_000))
+    rt.set_transcript_store(InMemoryTranscriptStore())
+    monkeypatch.setattr(
+        "agency.pods.pod_b.main.fetch_recent_diffs", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        "agency.pods.pod_b.main.run_static_analyzers", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        "agency.pods.pod_b.main.triage_findings", AsyncMock(return_value=[])
+    )
+    yield
+    rt._shift_budget = prev_sb
+    rt._transcript_store = prev_ts
+
+
 class TestRouting:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("pod", ["A", "B", "C", "D"])

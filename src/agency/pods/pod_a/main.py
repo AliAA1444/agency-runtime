@@ -16,8 +16,9 @@ from agency.circuit_breakers import TokenBudget, task_timeout
 from agency.config import POD_TIMEOUT_SECONDS
 from agency.exceptions import BudgetExceeded, TaskTimedOut
 from agency.llm import TokenCountedLLM
+from agency.pods.cross_pod import emit_follow_up
 from agency.pods.pod_a.debate import run_debate
-from agency.pods.pod_a.runtime import get_shift_budget, get_transcript_store
+from agency.pods.pod_a.runtime import get_shift_budget, get_task_queue, get_transcript_store
 from agency.pods.pod_a.scout import scout_candidates
 from agency.pods.pod_a.transcripts import save_transcript
 from agency.pods.pod_a.triage import composite_score, triage_candidate
@@ -27,6 +28,7 @@ from agency.state import (
     DebateOutcome,
     FocusArea,
     PodOutput,
+    QualityReport,
     TriageVerdict,
 )
 from agency.util import bounded_gather
@@ -117,6 +119,30 @@ async def pod_a_node(state: AgencyState) -> dict[str, Any]:
 
     transcript_id = await save_transcript(task.task_id, debates, transcript_store)
     artifact = _build_artifact(debates, truncation_note)
+
+    # Cross-pod handoff: if any QualityReport carries a follow_up_suggestion,
+    # enqueue it as a follow-up task for the orchestrator to pick up later.
+    task_queue = get_task_queue()
+    if task_queue is not None:
+        for debate in debates:
+            if isinstance(debate.artifact, QualityReport) and debate.artifact.follow_up_suggestion:
+                suggestion = debate.artifact.follow_up_suggestion
+                target = suggestion.get("target_pod", "B")
+                payload = suggestion.get("payload", {})
+                priority = int(suggestion.get("priority", 5))
+                reason = str(suggestion.get("reason", "Pod A Director suggestion"))
+                try:
+                    await emit_follow_up(
+                        origin_task_id=task.task_id,
+                        origin_pod="A",
+                        target_pod=target,
+                        payload=payload if isinstance(payload, dict) else {},
+                        priority=priority,
+                        reason=reason,
+                        queue=task_queue,
+                    )
+                except Exception as e:
+                    log.warning("failed to emit follow-up for %s: %s", debate.candidate_full_name, e)
 
     return {
         "pod_output": PodOutput(

@@ -12,6 +12,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from agency.config import GRAPH_RECURSION_LIMIT
 from agency.pods.pod_a.main import pod_a_node
+from agency.pods.pod_b.main import pod_b_node
 from agency.router import (
     route_after_human,
     route_after_supervisor,
@@ -23,7 +24,6 @@ from agency.stubs import (
     execute_action_node,
     human_gate_node,
     log_rejection_node,
-    pod_b_node,
     pod_c_node,
     pod_d_node,
     supervisor_node,

@@ -11,7 +11,7 @@ Schema sources:
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, Field
 
@@ -164,6 +164,77 @@ class QualityReport(BaseModel):
     high_signal_agreements: list[str] = Field(default_factory=list)
     unresolved_disagreements: list[str] = Field(default_factory=list)
     supervisor_recommended_action: Literal["APPROVE", "ESCALATE"]
+    follow_up_suggestion: dict[str, Any] | None = None
+
+
+# --- Pod B: Security Auditor schemas --------------------------------------
+
+SecurityLanguage = Literal["python", "javascript", "typescript", "go", "rust", "other"]
+AnalysisTool = Literal["semgrep", "bandit", "gosec"]
+FindingSeverity = Literal["info", "low", "medium", "high", "critical"]
+FindingClassification = Literal["false_positive", "low_severity", "requires_review", "critical"]
+
+
+class ChangedFile(BaseModel):
+    """One changed file from a GitHub commit diff."""
+
+    path: str
+    language: SecurityLanguage
+    diff_hunks: list[str]
+    full_content_excerpt: str = Field(max_length=4096)
+    changed_line_ranges: list[tuple[int, int]]
+
+
+class Finding(BaseModel):
+    """A static-analysis finding deduplicated by fingerprint."""
+
+    rule_id: str
+    tool: AnalysisTool
+    severity: FindingSeverity
+    file_path: str
+    line_start: int
+    line_end: int
+    message: str
+    code_snippet: str = Field(max_length=500)
+    fingerprint: str
+
+
+class TriagedFinding(BaseModel):
+    """LLM-classified finding."""
+
+    finding: Finding
+    classification: FindingClassification
+    reasoning: str
+    confidence: float = Field(ge=0.0, le=1.0)
+
+
+class TestPlan(BaseModel):
+    unit_tests: list[str]
+    integration_tests: list[str]
+    manual_verification_steps: list[str]
+
+
+class PatchProposal(BaseModel):
+    """Pod B Director-synthesized artifact (per .claude/agents/director.md)."""
+
+    artifact_type: Literal["PatchProposal"] = "PatchProposal"
+    pod: Literal["B"] = "B"
+    task_id: str
+    target_file: str
+    vulnerability_class: str
+    cve_reference: str | None = None
+    patch_description: str
+    diff_text: str
+    test_plan: TestPlan
+    files_modified: list[str]
+    introduces_dependencies: bool
+    risk_assessment: Literal["low", "medium", "high"]
+    high_signal_agreements: list[str] = Field(default_factory=list)
+    unresolved_disagreements: list[str] = Field(default_factory=list)
+    supervisor_recommended_action: Literal["APPROVE", "ESCALATE"]
+
+
+# --- Shared debate schemas ------------------------------------------------
 
 
 class DebateRound(BaseModel):
@@ -176,13 +247,13 @@ class DebateRound(BaseModel):
 
 
 class DebateOutcome(BaseModel):
-    """Result of run_debate for one candidate."""
+    """Result of run_debate for one candidate or security finding."""
 
     candidate_full_name: str
     rounds: list[DebateRound]
     converged: bool
     fatal_unresolved: bool
-    artifact: QualityReport | None  # None when DEFER or partial
+    artifact: QualityReport | PatchProposal | None  # None when DEFER or partial
     deferred: bool = False
     tokens_consumed: int = 0
     note: str | None = None
