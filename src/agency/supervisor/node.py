@@ -17,6 +17,7 @@ from typing import Any, cast
 from langchain_core.runnables import RunnableConfig
 
 from agency.circuit_breakers import TokenBudget
+from agency.config import Settings
 from agency.exceptions import BudgetExceeded, SchemaValidationFailure
 from agency.llm import TokenCountedLLM
 from agency.state import AgencyState, Decision, PodOutput, SupervisorVerdict
@@ -28,6 +29,18 @@ from .sanity import is_suspect_reasoning
 log = logging.getLogger(__name__)
 
 _VALID_DECISIONS: frozenset[str] = frozenset({"APPROVE", "REJECT", "ESCALATE"})
+
+_settings = Settings()
+
+
+def _check_dev_mode_warning() -> None:
+    if _settings.dev_mode:
+        log.warning(
+            "supervisor.dev_mode_enabled — force_decision hook is ACTIVE — not for production",
+        )
+
+
+_check_dev_mode_warning()
 
 _SUPERVISOR_TOKEN_BUDGET = 15_000  # covers 8K in + 2K out + safety margin
 
@@ -65,12 +78,15 @@ async def supervisor_node(
     if pod_output is None:
         raise ValueError("supervisor_node invoked without pod_output in state")
 
-    # Test hook: bypass LLM when force_decision is set in the task payload.
-    force_raw = task.payload.get("force_decision")
-    if isinstance(force_raw, str) and force_raw in _VALID_DECISIONS:
-        decision = cast(Decision, force_raw)
-        verdict = SupervisorVerdict(decision=decision, reasoning="force_decision hook")
-        return {"pending_supervisor_verdict": verdict}
+    # Test hook: only reachable when DEV_MODE=true. Production tasks never set
+    # this; the hook is silently unreachable without dev_mode, which avoids
+    # leaking that it exists.
+    if _settings.dev_mode:
+        force_raw = task.payload.get("force_decision")
+        if isinstance(force_raw, str) and force_raw in _VALID_DECISIONS:
+            decision = cast(Decision, force_raw)
+            verdict = SupervisorVerdict(decision=decision, reasoning="force_decision hook")
+            return {"pending_supervisor_verdict": verdict}
 
     sys_prompt = supervisor_prompt_for(pod_output.pod)
     user_prompt = _format_for_review(pod_output)

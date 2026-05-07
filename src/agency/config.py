@@ -23,6 +23,12 @@ DEFAULT_TASK_TOKEN_BUDGET: int = 50_000
 
 GRAPH_RECURSION_LIMIT: int = 25
 
+# ScoutCache size caps. In-memory cap is per-process and ephemeral; Postgres cap
+# persists across shifts and tolerates a larger working set. Both are tunable via
+# env vars (SCOUT_CACHE_INMEM_CAP, SCOUT_CACHE_POSTGRES_CAP) through Settings.
+SCOUT_CACHE_INMEM_CAP: int = 10_000
+SCOUT_CACHE_POSTGRES_CAP: int = 50_000
+
 POD_TIMEOUT_SECONDS: dict[str, int] = {
     "A": 1200,
     "B": 1200,
@@ -89,6 +95,30 @@ class Settings(BaseSettings):
     github_token: str = Field(
         default="",
         description="Optional GitHub PAT — raises rate limit from 60 to 5000 req/hr",
+    )
+    dev_mode: bool = Field(
+        default=False,
+        description=(
+            "Enables the force_decision test hook in the Supervisor. "
+            "Must NEVER be True in production. Loaded from DEV_MODE env var. "
+            "Accepts true/1/yes (case-insensitive); anything else is False."
+        ),
+    )
+    scout_cache_inmem_cap: int = Field(
+        default=SCOUT_CACHE_INMEM_CAP,
+        description="Max entries for InMemoryScoutCache (SCOUT_CACHE_INMEM_CAP env var)",
+    )
+    scout_cache_postgres_cap: int = Field(
+        default=SCOUT_CACHE_POSTGRES_CAP,
+        description="Max entries for PostgresScoutCache (SCOUT_CACHE_POSTGRES_CAP env var)",
+    )
+    transcript_retention_days_full: int = Field(
+        default=90,
+        description="Days to retain full transcript bodies (TRANSCRIPT_RETENTION_DAYS_FULL)",
+    )
+    transcript_retention_days_metadata: int = Field(
+        default=365,
+        description="Days to retain transcript metadata (TRANSCRIPT_RETENTION_DAYS_METADATA)",
     )
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

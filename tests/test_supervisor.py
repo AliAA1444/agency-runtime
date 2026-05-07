@@ -5,6 +5,7 @@ the constructor so supervisor_node never touches network or settings.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -84,6 +85,7 @@ def _patch_llm(monkeypatch: Any, verdict: SupervisorVerdict | Exception, tokens:
 class TestForceDecisionHook:
     @pytest.mark.asyncio
     async def test_force_approve_bypasses_llm(self, monkeypatch: Any) -> None:
+        monkeypatch.setattr("agency.supervisor.node._settings.dev_mode", True)
         llm_cls = MagicMock()
         monkeypatch.setattr("agency.supervisor.node.TokenCountedLLM", llm_cls)
         output = _make_pod_output("A", irreversible=False)
@@ -95,6 +97,7 @@ class TestForceDecisionHook:
 
     @pytest.mark.asyncio
     async def test_force_reject_bypasses_llm(self, monkeypatch: Any) -> None:
+        monkeypatch.setattr("agency.supervisor.node._settings.dev_mode", True)
         llm_cls = MagicMock()
         monkeypatch.setattr("agency.supervisor.node.TokenCountedLLM", llm_cls)
         output = _make_pod_output("B", irreversible=False)
@@ -103,6 +106,71 @@ class TestForceDecisionHook:
         verdict = result["pending_supervisor_verdict"]
         assert verdict.decision == "REJECT"
         llm_cls.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Fix 1: force_decision gated on DEV_MODE
+# ---------------------------------------------------------------------------
+
+
+class TestForceDecisionGating:
+    @pytest.mark.asyncio
+    async def test_force_decision_ignored_in_production(self, monkeypatch: Any) -> None:
+        """With dev_mode=False, force_decision="APPROVE" on an irreversible Pod B
+        output must still go through all four layers and be forced to ESCALATE by
+        Layer 4. The hook is unreachable."""
+        monkeypatch.setattr("agency.supervisor.node._settings.dev_mode", False)
+        llm_approve = SupervisorVerdict(
+            decision="APPROVE",
+            reasoning="Patch looks safe and well tested to be approved",
+            flagged_concerns=[],
+        )
+        _patch_llm(monkeypatch, llm_approve)
+        output = _make_pod_output("B", irreversible=True)
+        state = _make_state(output, force_decision="APPROVE")
+        result = await supervisor_node(state)
+        verdict = result["pending_supervisor_verdict"]
+        # Layer 4 must override to ESCALATE even though force_decision="APPROVE"
+        assert verdict.decision == "ESCALATE"
+        assert "Irreversible action requires human approval" in verdict.reasoning
+
+    @pytest.mark.asyncio
+    async def test_force_decision_honored_in_dev_mode(self, monkeypatch: Any) -> None:
+        """With dev_mode=True, force_decision="APPROVE" returns immediately without
+        hitting the LLM or any defense layer."""
+        monkeypatch.setattr("agency.supervisor.node._settings.dev_mode", True)
+        llm_cls = MagicMock()
+        monkeypatch.setattr("agency.supervisor.node.TokenCountedLLM", llm_cls)
+        output = _make_pod_output("A", irreversible=False)
+        state = _make_state(output, force_decision="APPROVE")
+        result = await supervisor_node(state)
+        verdict = result["pending_supervisor_verdict"]
+        assert verdict.decision == "APPROVE"
+        llm_cls.assert_not_called()
+
+    def test_dev_mode_warning_logged(self, monkeypatch: Any, caplog: Any) -> None:
+        """_check_dev_mode_warning() emits WARNING when dev_mode=True, nothing
+        when dev_mode=False."""
+        import agency.supervisor.node as node_mod
+
+        # dev_mode=True → warning fires
+        monkeypatch.setattr("agency.supervisor.node._settings.dev_mode", True)
+        with caplog.at_level(logging.WARNING, logger="agency.supervisor.node"):
+            node_mod._check_dev_mode_warning()
+        assert any(
+            "supervisor.dev_mode_enabled" in r.getMessage() or "force_decision hook is ACTIVE" in r.getMessage()
+            for r in caplog.records
+        ), f"Expected dev_mode warning in log, got: {[r.getMessage() for r in caplog.records]}"
+
+        caplog.clear()
+
+        # dev_mode=False → no warning
+        monkeypatch.setattr("agency.supervisor.node._settings.dev_mode", False)
+        with caplog.at_level(logging.WARNING, logger="agency.supervisor.node"):
+            node_mod._check_dev_mode_warning()
+        assert not any(
+            "force_decision" in r.getMessage() for r in caplog.records
+        )
 
 
 # ---------------------------------------------------------------------------

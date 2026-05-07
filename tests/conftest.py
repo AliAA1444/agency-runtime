@@ -1,6 +1,8 @@
 """Shared pytest fixtures."""
 from __future__ import annotations
 
+from collections.abc import Generator
+
 import pytest
 
 from agency.circuit_breakers import InMemoryShiftBudget, TokenBudget
@@ -30,3 +32,15 @@ def _supervisor_shift_budget_global() -> None:
     Tests that want to override it can call set_shift_budget() themselves.
     """
     set_shift_budget(InMemoryShiftBudget(limit=100_000_000))
+
+
+@pytest.fixture(autouse=True)
+def _dev_mode_enabled(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    """Enable dev_mode for all tests so force_decision hook is reachable.
+
+    Individual tests that need to assert production behavior (dev_mode=False)
+    can override with their own monkeypatch.setattr call, which takes effect
+    after this autouse fixture and reverts cleanly at teardown.
+    """
+    monkeypatch.setattr("agency.supervisor.node._settings.dev_mode", True)
+    yield
