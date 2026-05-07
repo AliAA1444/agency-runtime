@@ -1,6 +1,7 @@
 """Tests for the token-counted LLM wrapper."""
 from __future__ import annotations
 
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -10,7 +11,13 @@ from pydantic import BaseModel
 
 from agency.circuit_breakers import InMemoryShiftBudget, TokenBudget
 from agency.exceptions import BudgetExceeded, SchemaValidationFailure
-from agency.llm import TokenCountedLLM
+from agency.llm import (
+    _RETRY_WARNING_THRESHOLD,
+    _RETRY_WINDOW_SECONDS,
+    TokenCountedLLM,
+    _reset_retry_tracking,
+    _validation_retry_counter,
+)
 
 
 class _Schema(BaseModel):
@@ -142,3 +149,113 @@ class TestTruncation:
         # Truncated user should fit within (max_input_tokens - len(system_tokens))
         assert len(enc.encode(sent_user)) <= 200
         assert "[... truncated ...]" in sent_user
+
+
+# ---------------------------------------------------------------------------
+# Fix 3: Schema-validation retry counter and warning
+# ---------------------------------------------------------------------------
+
+
+def _invalid_response() -> MagicMock:
+    """LLM returns JSON missing the required `count` field."""
+    return _mock_response('{"field": "x"}', prompt_tokens=20, completion_tokens=10)
+
+
+def _valid_response() -> MagicMock:
+    return _mock_response('{"field":"x","count":3}', prompt_tokens=25, completion_tokens=12)
+
+
+class TestValidationRetryCounter:
+    @pytest.fixture(autouse=True)
+    def _clean(self) -> None:
+        _reset_retry_tracking()
+
+    @pytest.fixture
+    def director_llm(self, task_budget: TokenBudget, shift_budget: InMemoryShiftBudget) -> TokenCountedLLM:
+        """A director-role LLM (uses kimi-k2.6)."""
+        instance = TokenCountedLLM(role="director", token_budget=task_budget, shift_budget=shift_budget)
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock()
+        instance._client = fake_client  # type: ignore[assignment]
+        return instance
+
+    @pytest.mark.asyncio
+    async def test_validation_retry_counter_increments(self, llm: TokenCountedLLM) -> None:
+        """Each schema-validation retry increments the process-level counter."""
+        for _ in range(3):
+            llm._client.chat.completions.create.side_effect = [_invalid_response(), _valid_response()]  # type: ignore[attr-defined]
+            await llm.complete(system="s", user="u", schema=_Schema, max_output_tokens=200)
+        model_id = llm._model
+        assert _validation_retry_counter.get(model_id, 0) == 3
+
+    @pytest.mark.asyncio
+    async def test_validation_warning_fires_at_threshold(
+        self, llm: TokenCountedLLM, caplog: Any
+    ) -> None:
+        """At exactly _RETRY_WARNING_THRESHOLD retries, a WARNING is emitted once."""
+        with caplog.at_level(logging.WARNING, logger="agency.llm"):
+            for _ in range(_RETRY_WARNING_THRESHOLD):
+                llm._client.chat.completions.create.side_effect = [_invalid_response(), _valid_response()]  # type: ignore[attr-defined]
+                await llm.complete(system="s", user="u", schema=_Schema, max_output_tokens=200)
+
+        warnings = [r for r in caplog.records if "schema_validation_retries_elevated" in r.getMessage()]
+        assert len(warnings) == 1, f"Expected 1 warning, got {len(warnings)}"
+        model_id = llm._model
+        assert model_id in warnings[0].getMessage()
+        # Counter resets after warning
+        assert _validation_retry_counter.get(model_id, 0) == 0
+
+    @pytest.mark.asyncio
+    async def test_validation_warning_does_not_fire_below_threshold(
+        self, llm: TokenCountedLLM, caplog: Any
+    ) -> None:
+        """No warning when retries < _RETRY_WARNING_THRESHOLD."""
+        with caplog.at_level(logging.WARNING, logger="agency.llm"):
+            for _ in range(_RETRY_WARNING_THRESHOLD - 1):
+                llm._client.chat.completions.create.side_effect = [_invalid_response(), _valid_response()]  # type: ignore[attr-defined]
+                await llm.complete(system="s", user="u", schema=_Schema, max_output_tokens=200)
+
+        warnings = [r for r in caplog.records if "schema_validation_retries_elevated" in r.getMessage()]
+        assert len(warnings) == 0
+
+    @pytest.mark.asyncio
+    async def test_window_reset(self, llm: TokenCountedLLM, monkeypatch: Any) -> None:
+        """Advancing time past the window resets the counter for the next call."""
+        fake_time = [1000.0]
+        monkeypatch.setattr("agency.llm.time.monotonic", lambda: fake_time[0])
+
+        llm._client.chat.completions.create.side_effect = [_invalid_response(), _valid_response()]  # type: ignore[attr-defined]
+        await llm.complete(system="s", user="u", schema=_Schema, max_output_tokens=200)
+
+        model_id = llm._model
+        assert _validation_retry_counter.get(model_id, 0) == 1
+
+        # Advance past the window
+        fake_time[0] += _RETRY_WINDOW_SECONDS + 1
+
+        llm._client.chat.completions.create.side_effect = [_invalid_response(), _valid_response()]  # type: ignore[attr-defined]
+        await llm.complete(system="s", user="u", schema=_Schema, max_output_tokens=200)
+
+        # Counter should be 1 again (new window), not 2
+        assert _validation_retry_counter.get(model_id, 0) == 1
+
+    @pytest.mark.asyncio
+    async def test_per_model_isolation(
+        self,
+        llm: TokenCountedLLM,
+        director_llm: TokenCountedLLM,
+    ) -> None:
+        """Retries on the workhorse model do not affect the director counter."""
+        for _ in range(3):
+            llm._client.chat.completions.create.side_effect = [_invalid_response(), _valid_response()]  # type: ignore[attr-defined]
+            await llm.complete(system="s", user="u", schema=_Schema, max_output_tokens=200)
+
+        for _ in range(2):
+            director_llm._client.chat.completions.create.side_effect = [_invalid_response(), _valid_response()]  # type: ignore[attr-defined]
+            await director_llm.complete(system="s", user="u", schema=_Schema, max_output_tokens=200)
+
+        wh_model = llm._model
+        dir_model = director_llm._model
+        assert _validation_retry_counter.get(wh_model, 0) == 3
+        assert _validation_retry_counter.get(dir_model, 0) == 2
+        assert wh_model != dir_model

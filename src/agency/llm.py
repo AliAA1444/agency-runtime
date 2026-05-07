@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any, Literal, TypeVar, cast
 
 import tiktoken
@@ -59,6 +60,43 @@ _TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (
     APITimeoutError,
     RateLimitError,
 )
+
+# Schema-validation retry observability. Process-level counters keyed by model ID.
+# The window resets when _RETRY_WINDOW_SECONDS elapses; the warning fires once per
+# window per model when the count exceeds _RETRY_WARNING_THRESHOLD. This is
+# observability only — it never changes which calls succeed or fail.
+_validation_retry_counter: dict[str, int] = {}
+_validation_retry_window_start: dict[str, float] = {}
+_RETRY_WARNING_THRESHOLD = 5
+_RETRY_WINDOW_SECONDS = 15 * 60
+
+
+def _reset_retry_tracking() -> None:
+    """Reset counters and windows. Exposed for tests that need clean state."""
+    _validation_retry_counter.clear()
+    _validation_retry_window_start.clear()
+
+
+def _record_validation_retry(model_id: str) -> None:
+    """Increment retry counter for model_id; emit a rate-limited WARNING at threshold."""
+    now = time.monotonic()
+    window_start = _validation_retry_window_start.get(model_id)
+    if window_start is None or now - window_start > _RETRY_WINDOW_SECONDS:
+        _validation_retry_window_start[model_id] = now
+        _validation_retry_counter[model_id] = 0
+    _validation_retry_counter[model_id] = _validation_retry_counter.get(model_id, 0) + 1
+    count = _validation_retry_counter[model_id]
+    if count >= _RETRY_WARNING_THRESHOLD:
+        log.warning(
+            "llm.schema_validation_retries_elevated — model=%s count=%d window_minutes=%d"
+            " — possible model regression",
+            model_id,
+            count,
+            _RETRY_WINDOW_SECONDS // 60,
+        )
+        # Reset after warning so it fires at most once per window.
+        _validation_retry_counter[model_id] = 0
+        _validation_retry_window_start[model_id] = now
 
 
 def _count_tokens(text: str) -> int:
@@ -256,6 +294,8 @@ class TokenCountedLLM:
         else:
             await self._record_consumption(total_tokens)
             return obj, total_tokens
+
+        _record_validation_retry(self._model)
 
         retry_messages: list[dict[str, str]] = [
             *messages,
