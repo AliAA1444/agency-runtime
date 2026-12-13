@@ -5,7 +5,8 @@ a supervisor checks every result, and any irreversible action (such as opening
 a pull request) waits for a human to approve it. Token use is capped at several
 levels.
 
-This repository is at **v0.2.0** (May 2026). It is a personal project.
+This repository is at the **v0.2.0 hardening commit** (May 2026; `pyproject.toml`
+still says 0.1.0). It is a personal project.
 
 ## The problem
 
